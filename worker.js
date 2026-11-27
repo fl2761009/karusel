@@ -7,7 +7,7 @@ export default {
   async fetch(request) {
     const upgradeHeader = request.headers.get('Upgrade');
     if (!upgradeHeader || upgradeHeader !== 'websocket') {
-      return new Response('OK', { status: 200 });
+      return new Response('OK v2', { status: 200 });
     }
 
     const webSocketPair = new WebSocketPair();
@@ -15,39 +15,30 @@ export default {
     server.accept();
 
     let remoteSocket = null;
+    let writer = null;
     let isHeaderParsed = false;
-    // WritableStream is locked damn
-    let writeQueue = Promise.resolve();
-
-    const enqueueWrite = (data) => {
-      writeQueue = writeQueue.then(async () => {
-        if (!remoteSocket) return;
-        const writer = remoteSocket.writable.getWriter();
-        try {
-          await writer.write(data);
-        } finally {
-          writer.releaseLock();
-        }
-      }).catch(() => {
-        if (server.readyState === 1) server.close(1011, 'Write failed');
-      });
-    };
 
     server.addEventListener('message', (event) => {
       try {
         const chunk = new Uint8Array(event.data);
 
-        if (isHeaderParsed && remoteSocket) {
-          enqueueWrite(chunk);
+        // Если соединение уже открыто — пишем напрямую в постоянный writer (V8 сам держит очередь)
+        if (isHeaderParsed && writer) {
+          writer.write(chunk).catch(() => {
+            if (server.readyState === 1) server.close(1011, 'Write failed');
+          });
           return;
         }
 
+        // 1. Проверка минимальной длины заголовка VLESS (24 байта)
         if (chunk.byteLength < 24) {
           server.close(1002, 'Invalid VLESS header');
           return;
         }
 
         const version = chunk.at(0);
+
+        // 2. Сверка UUID (байты 1..16)
         const receivedUuid = formatUUID(chunk.slice(1, 17));
         if (receivedUuid !== USER_ID.toLowerCase()) {
           server.close(1008, 'Unauthorized UUID');
@@ -61,6 +52,7 @@ export default {
           return;
         }
 
+        // 3. Чтение целевого порта и адреса
         let offset = 19 + optLength;
         const port = (chunk.at(offset) << 8) | chunk.at(offset + 1);
         const addrType = chunk.at(offset + 2);
@@ -68,14 +60,17 @@ export default {
 
         let host = '';
         if (addrType === 1) {
+          // IPv4
           host = `${chunk.at(offset)}.${chunk.at(offset + 1)}.${chunk.at(offset + 2)}.${chunk.at(offset + 3)}`;
           offset += 4;
         } else if (addrType === 2) {
+          // Доменное имя
           const domainLen = chunk.at(offset);
           offset += 1;
           host = new TextDecoder().decode(chunk.slice(offset, offset + domainLen));
           offset += domainLen;
         } else if (addrType === 3) {
+          // IPv6
           const parts = [];
           for (let i = 0; i < 8; i++) {
             parts.push(((chunk.at(offset + i * 2) << 8) | chunk.at(offset + i * 2 + 1)).toString(16));
@@ -90,15 +85,21 @@ export default {
         isHeaderParsed = true;
         const payload = chunk.slice(offset);
 
+        // 4. Отправляем клиенту подтверждение VLESS
         server.send(new Uint8Array([version, 0]));
 
+        // 5. Открываем исходящий TCP-сокет и один раз захватываем writer
         const targetHost = PROXY_IP || host;
         remoteSocket = connect({ hostname: targetHost, port: port });
+        writer = remoteSocket.writable.getWriter();
 
         if (payload.byteLength > 0) {
-          enqueueWrite(payload);
+          writer.write(payload).catch(() => {
+            if (server.readyState === 1) server.close(1011, 'Initial write failed');
+          });
         }
 
+        // 6. Перенаправляем входящие данные от целевого сервера обратно в WebSocket
         pipeRemoteToWebSocket(remoteSocket, server);
       } catch (err) {
         server.close(1011, err.message);
@@ -106,7 +107,13 @@ export default {
     });
 
     server.addEventListener('close', () => {
-      if (remoteSocket) remoteSocket.close();
+      if (writer) {
+        writer.releaseLock();
+        writer = null;
+      }
+      if (remoteSocket) {
+        remoteSocket.close();
+      }
     });
 
     return new Response(null, { status: 101, webSocket: client });
@@ -119,9 +126,12 @@ async function pipeRemoteToWebSocket(remoteSocket, ws) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (ws.readyState === 1) ws.send(value);
+      if (ws.readyState === 1) {
+        ws.send(value);
+      }
     }
   } catch (e) {
+    // close
   } finally {
     if (ws.readyState === 1) ws.close();
   }
