@@ -1,37 +1,44 @@
 import { connect } from 'cloudflare:sockets';
 
 const USER_ID = '31e8ad52-31a3-453a-85b3-c19b9f3002a0';
-
-// Резервный
-const PROXY_IP = ''; 
+const PROXY_IP = '';
 
 export default {
   async fetch(request) {
     const upgradeHeader = request.headers.get('Upgrade');
-    
-    // Если это обычный HTTP-запрос—отдаем заглушку обычного сайта
     if (!upgradeHeader || upgradeHeader !== 'websocket') {
       return new Response('OK', { status: 200 });
     }
 
     const webSocketPair = new WebSocketPair();
-    const client = webSocketPair;
-    const server = webSocketPair;
-
+    const [client, server] = Object.values(webSocketPair);
     server.accept();
 
     let remoteSocket = null;
     let isHeaderParsed = false;
- 
-    server.addEventListener('message', async (event) => {
+    // WritableStream is locked damn
+    let writeQueue = Promise.resolve();
+
+    const enqueueWrite = (data) => {
+      writeQueue = writeQueue.then(async () => {
+        if (!remoteSocket) return;
+        const writer = remoteSocket.writable.getWriter();
+        try {
+          await writer.write(data);
+        } finally {
+          writer.releaseLock();
+        }
+      }).catch(() => {
+        if (server.readyState === 1) server.close(1011, 'Write failed');
+      });
+    };
+
+    server.addEventListener('message', (event) => {
       try {
         const chunk = new Uint8Array(event.data);
 
-        // Если соединение уже установлено—просто пересылаем байты дальше
         if (isHeaderParsed && remoteSocket) {
-          const writer = remoteSocket.writable.getWriter();
-          await writer.write(chunk);
-          writer.releaseLock();
+          enqueueWrite(chunk);
           return;
         }
 
@@ -40,40 +47,38 @@ export default {
           return;
         }
 
-        const version = chunk; // 0
-        
-        // Проверка UUID (байты с 1 по 16)
+        const version = chunk.at(0);
         const receivedUuid = formatUUID(chunk.slice(1, 17));
         if (receivedUuid !== USER_ID.toLowerCase()) {
           server.close(1008, 'Unauthorized UUID');
           return;
         }
 
-        const optLength = chunk;
-        const command = chunk; // 1 = TCP, 2 = UDP
+        const optLength = chunk.at(17);
+        const command = chunk.at(18);
         if (command !== 1) {
           server.close(1003, 'Only TCP supported');
           return;
         }
 
         let offset = 19 + optLength;
-        const port = (chunk << 8) | chunk;
-        const addrType = chunk;
+        const port = (chunk.at(offset) << 8) | chunk.at(offset + 1);
+        const addrType = chunk.at(offset + 2);
         offset += 3;
 
         let host = '';
-        if (addrType === 1) { // IPv4
-          host = `${chunk}.${chunk}.${chunk}.${chunk}`;
+        if (addrType === 1) {
+          host = `${chunk.at(offset)}.${chunk.at(offset + 1)}.${chunk.at(offset + 2)}.${chunk.at(offset + 3)}`;
           offset += 4;
-        } else if (addrType === 2) { // Доменное имя
-          const domainLen = chunk;
+        } else if (addrType === 2) {
+          const domainLen = chunk.at(offset);
           offset += 1;
           host = new TextDecoder().decode(chunk.slice(offset, offset + domainLen));
           offset += domainLen;
-        } else if (addrType === 3) { // IPv6
+        } else if (addrType === 3) {
           const parts = [];
           for (let i = 0; i < 8; i++) {
-            parts.push(((chunk << 8) | chunk).toString(16));
+            parts.push(((chunk.at(offset + i * 2) << 8) | chunk.at(offset + i * 2 + 1)).toString(16));
           }
           host = parts.join(':');
           offset += 16;
@@ -85,23 +90,16 @@ export default {
         isHeaderParsed = true;
         const payload = chunk.slice(offset);
 
-        // 2. Отправляем клиенту подтверждение 
         server.send(new Uint8Array([version, 0]));
 
-        // 3. Открываем исходящее TCP-соединение через API
         const targetHost = PROXY_IP || host;
         remoteSocket = connect({ hostname: targetHost, port: port });
 
-        // send
         if (payload.byteLength > 0) {
-          const writer = remoteSocket.writable.getWriter();
-          await writer.write(payload);
-          writer.releaseLock();
+          enqueueWrite(payload);
         }
 
-        // read
         pipeRemoteToWebSocket(remoteSocket, server);
-
       } catch (err) {
         server.close(1011, err.message);
       }
@@ -121,12 +119,9 @@ async function pipeRemoteToWebSocket(remoteSocket, ws) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (ws.readyState === 1) {
-        ws.send(value);
-      }
+      if (ws.readyState === 1) ws.send(value);
     }
   } catch (e) {
-    // close
   } finally {
     if (ws.readyState === 1) ws.close();
   }
